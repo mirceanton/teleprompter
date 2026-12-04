@@ -66,6 +66,8 @@ type Service struct {
 	postLogoutURL string
 	secureCookies bool
 	callbackPath  string
+	requiredClaim string // claim name checked at login ("" when disabled)
+	requiredValue string // value that claim must contain ("" disables the check)
 	mu            sync.Mutex
 	sessions      map[string]*webSession
 	tokens        TokenVerifier
@@ -104,6 +106,12 @@ func NewFromEnv(ctx context.Context) (*Service, error) {
 		scopes = []string{oidc.ScopeOpenID, "profile", "email"}
 	}
 
+	requiredValue := strings.TrimSpace(os.Getenv("OIDC_REQUIRED_GROUP"))
+	requiredClaim := strings.TrimSpace(os.Getenv("OIDC_GROUPS_CLAIM"))
+	if requiredClaim == "" {
+		requiredClaim = "groups"
+	}
+
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
 		return nil, fmt.Errorf("OIDC discovery failed for issuer %q: %w", issuer, err)
@@ -127,6 +135,8 @@ func NewFromEnv(ctx context.Context) (*Service, error) {
 		postLogoutURL: redirect.Scheme + "://" + redirect.Host + "/",
 		secureCookies: redirect.Scheme == "https",
 		callbackPath:  redirect.Path,
+		requiredClaim: requiredClaim,
+		requiredValue: requiredValue,
 		sessions:      make(map[string]*webSession),
 	}, nil
 }
@@ -219,6 +229,14 @@ func (s *Service) CallbackHandler(w http.ResponseWriter, r *http.Request) {
 	if err := idToken.Claims(&claims); err != nil {
 		http.Error(w, "failed to parse claims", http.StatusUnauthorized)
 		return
+	}
+
+	if s.requiredValue != "" {
+		var all map[string]any
+		if err := idToken.Claims(&all); err != nil || !claimContains(all[s.requiredClaim], s.requiredValue) {
+			http.Error(w, fmt.Sprintf("access denied: your account lacks the required %q value in the %q claim", s.requiredValue, s.requiredClaim), http.StatusForbidden)
+			return
+		}
 	}
 
 	name := claims.Name
@@ -350,6 +368,22 @@ func (s *Service) clearCookie(w http.ResponseWriter, name string) {
 		Secure:   s.secureCookies,
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+// claimContains reports whether a claim value, either a single string or a
+// list of strings, contains want.
+func claimContains(claim any, want string) bool {
+	switch v := claim.(type) {
+	case string:
+		return v == want
+	case []any:
+		for _, item := range v {
+			if str, ok := item.(string); ok && str == want {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // safeNext only allows same-site absolute paths as post-login redirect

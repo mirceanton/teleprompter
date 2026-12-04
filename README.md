@@ -54,6 +54,8 @@ The app will be available at **http://localhost:8080**.
 | `OIDC_CLIENT_SECRET` | OIDC client secret                                                     | —                      |
 | `OIDC_REDIRECT_URL`  | Absolute callback URL, e.g. `https://tp.example.com/auth/callback` (required when `OIDC_ISSUER_URL` is set) | —                      |
 | `OIDC_SCOPES`        | Space-separated scopes to request                                      | `openid profile email` |
+| `OIDC_REQUIRED_GROUP` | If set, only users whose ID token claim (see `OIDC_GROUPS_CLAIM`) contains this value may log in; others get a 403 | _(unset — any authenticated user)_ |
+| `OIDC_GROUPS_CLAIM`  | Name of the ID token claim (string or list of strings) checked against `OIDC_REQUIRED_GROUP` | `groups` |
 | `TOKENS_FILE`        | Path to persist Personal Access Tokens as JSON (multi-user mode only). Setting this makes tokens survive restarts — mount a volume to this path. | _(unset — tokens are in-memory only)_ |
 
 ## 🔐 Authentication (optional)
@@ -77,6 +79,10 @@ OIDC_CLIENT_ID=teleprompter
 OIDC_CLIENT_SECRET=<client secret>
 OIDC_REDIRECT_URL=https://tp.example.com/auth/callback
 ```
+
+### 🚪 Restricting login to a group
+
+Set `OIDC_REQUIRED_GROUP` to only allow users whose ID token carries that value in the `groups` claim (override the claim name with `OIDC_GROUPS_CLAIM`). Users without it are rejected at the callback with a `403`. Unset (the default), any user who can authenticate is allowed. In Keycloak, add a **Group Membership** mapper to the client (or its dedicated scope) with *Add to ID token* enabled, and set the claim name to `groups`. Note that Keycloak emits full group paths (e.g. `/youtube`) unless *Full group path* is turned off in the mapper.
 
 ### 🔑 Personal Access Tokens (for Stream Deck, scripts, etc.)
 
