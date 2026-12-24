@@ -1,438 +1,325 @@
-package hub
+package hub_test
 
 import (
-	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/mirceanton/teleprompter/internal/hub"
 )
 
-// drain discards any messages currently queued on ch, without blocking.
-func drain(ch chan []byte) {
-	for {
-		select {
-		case <-ch:
-		default:
+// These tests use the hub as its callers do: participants connect over a real
+// WebSocket, and trusted commands go through Do.
+
+type message map[string]any
+
+type client struct {
+	t    *testing.T
+	conn *websocket.Conn
+	id   string
+}
+
+type room struct {
+	*hub.Hub
+	t   *testing.T
+	url string
+}
+
+func newRoom(t *testing.T) room {
+	t.Helper()
+	h := hub.New()
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
 			return
 		}
+		h.Serve(conn)
+	}))
+	t.Cleanup(srv.Close)
+	return room{Hub: h, t: t, url: "ws" + strings.TrimPrefix(srv.URL, "http")}
+}
+
+// connect joins the room without announcing a role.
+func (r room) connect() *client {
+	r.t.Helper()
+	conn, _, err := websocket.DefaultDialer.Dial(r.url, nil)
+	if err != nil {
+		r.t.Fatalf("dial: %v", err)
+	}
+	r.t.Cleanup(func() { _ = conn.Close() })
+	c := &client{t: r.t, conn: conn}
+	c.id, _ = c.next("welcome")["participant_id"].(string)
+	return c
+}
+
+// join connects with a role and returns the state_sync received for it.
+func (r room) join(role string) (*client, message) {
+	r.t.Helper()
+	c := r.connect()
+	c.send(message{"type": "mode", "mode": role})
+	return c, c.next("state_sync")
+}
+
+func (c *client) send(msg message) {
+	c.t.Helper()
+	if err := c.conn.WriteJSON(msg); err != nil {
+		c.t.Fatalf("send: %v", err)
 	}
 }
 
-// readOne reads the next queued message off ch and decodes it as JSON. It
-// fails the test if no message is queued, since every send in these tests
-// happens synchronously before the read.
-func readOne(t *testing.T, ch chan []byte) map[string]interface{} {
+func (c *client) read() message {
+	c.t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var msg message
+	if err := c.conn.ReadJSON(&msg); err != nil {
+		c.t.Fatalf("read: %v", err)
+	}
+	return msg
+}
+
+// next returns the next message of the wanted type, skipping others.
+func (c *client) next(want string) message {
+	c.t.Helper()
+	for {
+		if msg := c.read(); msg["type"] == want {
+			return msg
+		}
+	}
+}
+
+// nextCommand returns the next message that isn't about who is connected.
+func (c *client) nextCommand() message {
+	c.t.Helper()
+	for {
+		msg := c.read()
+		switch msg["type"] {
+		case "connection_update", "participants_update", "participant_left":
+		default:
+			return msg
+		}
+	}
+}
+
+func expect(t *testing.T, got, want message) {
 	t.Helper()
-	select {
-	case data := <-ch:
-		var msg map[string]interface{}
-		if err := json.Unmarshal(data, &msg); err != nil {
-			t.Fatalf("unmarshal message: %v", err)
-		}
-		return msg
-	default:
-		t.Fatal("expected a message on the channel, got none")
-		return nil
-	}
-}
-
-func TestSendStateRehydratesScript(t *testing.T) {
-	h := New()
-	h.SetScript("hello world")
-
-	ctrl := h.Register(nil)
-	drain(ctrl.Send)
-
-	h.SendState(ctrl.ID)
-
-	msg := readOne(t, ctrl.Send)
-	if msg["type"] != "state_sync" {
-		t.Fatalf("type = %v, want %q", msg["type"], "state_sync")
-	}
-	if msg["script"] != "hello world" {
-		t.Fatalf("script = %v, want %q", msg["script"], "hello world")
-	}
-	if msg["has_script"] != true {
-		t.Fatalf("has_script = %v, want true", msg["has_script"])
-	}
-}
-
-func TestSendStateWithNoScriptYet(t *testing.T) {
-	h := New()
-
-	ctrl := h.Register(nil)
-	drain(ctrl.Send)
-
-	h.SendState(ctrl.ID)
-
-	msg := readOne(t, ctrl.Send)
-	if msg["script"] != "" {
-		t.Fatalf("script = %v, want empty string", msg["script"])
-	}
-	if msg["has_script"] != false {
-		t.Fatalf("has_script = %v, want false so the client doesn't mistake a never-set script for a legitimately-cleared one", msg["has_script"])
-	}
-}
-
-func TestSendStateAfterLegitimatelyClearedScript(t *testing.T) {
-	h := New()
-	h.SetScript("hello world")
-	h.SetScript("")
-
-	ctrl := h.Register(nil)
-	drain(ctrl.Send)
-
-	h.SendState(ctrl.ID)
-
-	msg := readOne(t, ctrl.Send)
-	if msg["script"] != "" {
-		t.Fatalf("script = %v, want empty string", msg["script"])
-	}
-	if msg["has_script"] != true {
-		t.Fatalf("has_script = %v, want true — an intentionally-cleared script should still converge on the client", msg["has_script"])
-	}
-}
-
-func TestSetScriptFromControllerRequiresControllerRole(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	ctrl := h.Register(nil)
-	drain(prompter.Send)
-	drain(ctrl.Send)
-
-	// prompter has no role set (never sent `mode: teleprompter` through
-	// UpdateRole in this test), so this must not persist.
-	h.SetScriptFromController(prompter.ID, "sneaky overwrite")
-
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-	if msg["has_script"] != false {
-		t.Fatalf("has_script = %v, want false: a non-controller's text message must not persist", msg["has_script"])
-	}
-
-	h.UpdateRole(ctrl.ID, "controller")
-	drain(ctrl.Send) // discard the participants_update broadcast from UpdateRole
-
-	h.SetScriptFromController(ctrl.ID, "legitimate update")
-
-	h.SendState(ctrl.ID)
-	msg = readOne(t, ctrl.Send)
-	if msg["script"] != "legitimate update" {
-		t.Fatalf("script = %v, want %q", msg["script"], "legitimate update")
-	}
-}
-
-func TestSendStateIncludesRecordedSettings(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	ctrl := h.Register(nil)
-	drain(prompter.Send)
-	drain(ctrl.Send)
-
-	h.RecordSetting(prompter.ID, "speed", map[string]interface{}{"value": 1.5})
-	h.RecordSetting(prompter.ID, "width", map[string]interface{}{"value": float64(80)})
-	h.RecordSetting(prompter.ID, "font_size", map[string]interface{}{"value": 3.0})
-	h.RecordSetting(prompter.ID, "lines_per_step", map[string]interface{}{"value": float64(3)})
-	h.RecordSetting(prompter.ID, "mirror", map[string]interface{}{"horizontal": true, "vertical": false})
-
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-
-	settings, ok := msg["settings"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("settings missing or wrong type: %#v", msg["settings"])
-	}
-	snap, ok := settings[prompter.ID].(map[string]interface{})
-	if !ok {
-		t.Fatalf("no settings snapshot for prompter %s: %#v", prompter.ID, settings)
-	}
-
-	want := map[string]interface{}{
-		"scrollSpeed":      1.5,
-		"textWidth":        float64(80),
-		"fontSize":         3.0,
-		"linesPerStep":     float64(3),
-		"horizontalMirror": true,
-	}
 	for k, v := range want {
-		if snap[k] != v {
-			t.Errorf("settings[%s] = %v, want %v", k, snap[k], v)
+		if !reflect.DeepEqual(got[k], v) {
+			t.Errorf("%s = %#v, want %#v (in %v)", k, got[k], v, got)
 		}
 	}
 }
 
-func TestRecordSettingIgnoresUnknownParticipant(t *testing.T) {
-	h := New()
-	ctrl := h.Register(nil)
-	drain(ctrl.Send)
-
-	h.RecordSetting("does-not-exist", "speed", map[string]interface{}{"value": 2.0})
-
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-	settings, _ := msg["settings"].(map[string]interface{})
-	if len(settings) != 0 {
-		t.Fatalf("settings = %#v, want empty", settings)
+func TestEmptyRoomState(t *testing.T) {
+	for _, role := range []string{"controller", "teleprompter"} {
+		_, sync := newRoom(t).join(role)
+		expect(t, sync, message{
+			"script": "", "has_script": false, "markdown_enabled": false,
+			"is_playing": false, "at_end": false, "settings": map[string]any{},
+		})
 	}
 }
 
-func TestRecordSettingIgnoresUnknownMessageType(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	ctrl := h.Register(nil)
-	drain(prompter.Send)
-	drain(ctrl.Send)
+// Every command a controller sends must reach the others in the shape the
+// pages expect, and be reflected in what later joiners are told.
+func TestControllerCommandsAreRelayedAndRetained(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		send     message
+		retained message
+	}{
+		{"start", message{"type": "start"}, message{"is_playing": true}},
+		{"pause", message{"type": "pause"}, message{"is_playing": false}},
+		{"beginning", message{"type": "go_to_beginning"}, message{"is_playing": false, "at_end": false}},
+		{"end", message{"type": "go_to_end"}, message{"is_playing": false, "at_end": true}},
+		{"scroll", message{"type": "scroll_lines", "direction": "forward", "lines": 3.0, "smooth": true}, message{"is_playing": false}},
+		{"text", message{"type": "text", "content": "hello"}, message{"script": "hello", "has_script": true}},
+		{"empty text", message{"type": "text", "content": ""}, message{"script": "", "has_script": true}},
+		{"markdown", message{"type": "markdown", "enabled": true}, message{"markdown_enabled": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRoom(t)
+			controller, _ := r.join("controller")
+			prompter, _ := r.join("teleprompter")
 
-	h.RecordSetting(prompter.ID, "go_to_beginning", map[string]interface{}{"value": 2.0})
+			controller.send(tc.send)
 
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-	settings, _ := msg["settings"].(map[string]interface{})
-	if len(settings) != 0 {
-		t.Fatalf("settings = %#v, want empty", settings)
+			if got := prompter.nextCommand(); !reflect.DeepEqual(got, tc.send) {
+				t.Errorf("teleprompter got %v, want %v", got, tc.send)
+			}
+			for _, role := range []string{"controller", "teleprompter"} {
+				_, sync := r.join(role)
+				expect(t, sync, tc.retained)
+			}
+		})
 	}
 }
 
-func TestUnregisterClearsSettings(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	ctrl := h.Register(nil)
-	drain(prompter.Send)
-	drain(ctrl.Send)
+func TestDoReachesEveryoneAndIsRetained(t *testing.T) {
+	r := newRoom(t)
+	controller, _ := r.join("controller")
+	prompter, _ := r.join("teleprompter")
 
-	h.RecordSetting(prompter.ID, "speed", map[string]interface{}{"value": 2.0})
-	h.Unregister(prompter)
-	drain(ctrl.Send) // discard the participant_left broadcast
+	r.Do(hub.Start{})
 
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-	settings, _ := msg["settings"].(map[string]interface{})
-	if len(settings) != 0 {
-		t.Fatalf("settings = %#v, want empty after unregister", settings)
+	expect(t, controller.nextCommand(), message{"type": "start"})
+	expect(t, prompter.nextCommand(), message{"type": "start"})
+	_, sync := r.join("teleprompter")
+	expect(t, sync, message{"is_playing": true})
+}
+
+func TestPlaybackTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmds []hub.Command
+		want message
+	}{
+		{"start clears the end position", []hub.Command{hub.GoToEnd{}, hub.Start{}}, message{"is_playing": true, "at_end": false}},
+		{"pause keeps the end position", []hub.Command{hub.GoToEnd{}, hub.Pause{}}, message{"is_playing": false, "at_end": true}},
+		{"end stops playback", []hub.Command{hub.Start{}, hub.GoToEnd{}}, message{"is_playing": false, "at_end": true}},
+		{"beginning stops playback", []hub.Command{hub.Start{}, hub.GoToBeginning{}}, message{"is_playing": false, "at_end": false}},
+		{"scrolling keeps playing", []hub.Command{hub.Start{}, hub.ScrollLines{Direction: hub.Forward, Lines: 5}}, message{"is_playing": true}},
+		{"a script stops playback", []hub.Command{hub.Start{}, hub.SetScript{Text: "x"}}, message{"is_playing": false, "at_end": false}},
+		{"a script clears the end position", []hub.Command{hub.GoToEnd{}, hub.SetScript{Text: "x"}}, message{"is_playing": false, "at_end": false}},
+		{"the last script wins", []hub.Command{hub.SetScript{Text: "a"}, hub.SetScript{Text: "b"}}, message{"script": "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRoom(t)
+			for _, cmd := range tc.cmds {
+				r.Do(cmd)
+			}
+			_, sync := r.join("teleprompter")
+			expect(t, sync, tc.want)
+		})
 	}
 }
 
-func TestSetScriptOverwritesPreviousValue(t *testing.T) {
-	h := New()
-	h.SetScript("first draft")
-	h.SetScript("second draft")
+func TestJoiningDoesNotDisturbThoseWatching(t *testing.T) {
+	r := newRoom(t)
+	r.Do(hub.SetScript{Text: "hello"})
+	r.Do(hub.Start{})
+	watching, _ := r.join("teleprompter")
 
-	ctrl := h.Register(nil)
-	drain(ctrl.Send)
+	_, sync := r.join("teleprompter")
+	expect(t, sync, message{"script": "hello", "is_playing": true})
 
-	h.SendState(ctrl.ID)
-	msg := readOne(t, ctrl.Send)
-	if msg["script"] != "second draft" {
-		t.Fatalf("script = %v, want %q", msg["script"], "second draft")
+	// The pause is the first command seen, so the join sent none before it.
+	r.Do(hub.Pause{})
+	expect(t, watching.nextCommand(), message{"type": "pause"})
+}
+
+// Anything that isn't a well-formed command from a controller is neither
+// relayed nor retained.
+func TestRejectedMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name, role string
+		msg        message
+	}{
+		{"start from a teleprompter", "teleprompter", message{"type": "start"}},
+		{"text from a teleprompter", "teleprompter", message{"type": "text", "content": "sneaky"}},
+		{"markdown from a teleprompter", "teleprompter", message{"type": "markdown", "enabled": true}},
+		{"start without a role", "", message{"type": "start"}},
+		{"unknown type", "controller", message{"type": "explode"}},
+		{"no type", "controller", message{"content": "x"}},
+		{"text without content", "controller", message{"type": "text"}},
+		{"markdown without enabled", "controller", message{"type": "markdown"}},
+		{"scroll sideways", "controller", message{"type": "scroll_lines", "direction": "left", "lines": 1}},
+		{"scroll by nothing", "controller", message{"type": "scroll_lines", "direction": "forward"}},
+		{"setting without a target", "controller", message{"type": "speed", "value": 2}},
+		{"mirror without a target", "controller", message{"type": "mirror", "horizontal": true}},
+		{"setting for an unknown target", "controller", message{"type": "speed", "value": 2, "target_id": "nobody"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRoom(t)
+			prompter, _ := r.join("teleprompter")
+			sender := r.connect()
+
+			if tc.role == "teleprompter" {
+				sender.send(message{"type": "mode", "mode": "teleprompter"})
+				sender.next("state_sync")
+			}
+			if tc.role != "controller" {
+				sender.send(tc.msg)
+			}
+			// Becoming a controller afterwards proves the hub has dealt with
+			// everything above, and that the connection survived it.
+			sender.send(message{"type": "mode", "mode": "controller"})
+			sender.next("state_sync")
+			if tc.role == "controller" {
+				sender.send(tc.msg)
+			}
+			sender.send(message{"type": "go_to_end"})
+
+			expect(t, prompter.nextCommand(), message{"type": "go_to_end"})
+			_, sync := r.join("controller")
+			expect(t, sync, message{
+				"has_script": false, "markdown_enabled": false,
+				"is_playing": false, "settings": map[string]any{},
+			})
+		})
 	}
 }
 
-func TestSendTeleprompterStateRehydratesScriptMarkdownAndPlayback(t *testing.T) {
-	h := New()
-	ctrl := h.Register(nil)
-	prompter := h.Register(nil)
-	drain(ctrl.Send)
-	drain(prompter.Send)
+func TestSettingsAreSentToAndRetainedForOneTeleprompter(t *testing.T) {
+	r := newRoom(t)
+	controller, _ := r.join("controller")
+	a, _ := r.join("teleprompter")
+	b, _ := r.join("teleprompter")
 
-	h.UpdateRole(ctrl.ID, "controller")
-	drain(ctrl.Send)
-	drain(prompter.Send) // discard the participants_update broadcast
+	for _, msg := range []message{
+		{"type": "speed", "value": 1.5},
+		{"type": "width", "value": 80.0},
+		{"type": "font_size", "value": 3.0},
+		{"type": "lines_per_step", "value": 3.0},
+		{"type": "mirror", "horizontal": true, "vertical": false},
+	} {
+		addressed := message{"target_id": a.id}
+		for k, v := range msg {
+			addressed[k] = v
+		}
+		controller.send(addressed)
+		if got := a.nextCommand(); !reflect.DeepEqual(got, msg) {
+			t.Errorf("teleprompter got %v, want %v", got, msg)
+		}
+	}
 
-	h.SetScriptFromController(ctrl.ID, "hello world")
-	h.SetMarkdownFromController(ctrl.ID, true)
-	h.SetPlaybackFromController(ctrl.ID, "start")
+	r.Do(hub.Pause{})
+	expect(t, b.nextCommand(), message{"type": "pause"}) // and none of a's settings
 
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
+	settings := map[string]any{
+		"scrollSpeed": 1.5, "textWidth": 80.0, "fontSize": 3.0,
+		"linesPerStep": 3.0, "horizontalMirror": true,
+	}
+	_, sync := r.join("controller")
+	expect(t, sync, message{"settings": map[string]any{a.id: settings}})
 
-	if msg["type"] != "state_sync" {
-		t.Fatalf("type = %v, want %q", msg["type"], "state_sync")
-	}
-	if msg["script"] != "hello world" {
-		t.Fatalf("script = %v, want %q", msg["script"], "hello world")
-	}
-	if msg["has_script"] != true {
-		t.Fatalf("has_script = %v, want true", msg["has_script"])
-	}
-	if msg["markdown_enabled"] != true {
-		t.Fatalf("markdown_enabled = %v, want true", msg["markdown_enabled"])
-	}
-	if msg["is_playing"] != true {
-		t.Fatalf("is_playing = %v, want true", msg["is_playing"])
-	}
-	if msg["at_end"] != false {
-		t.Fatalf("at_end = %v, want false", msg["at_end"])
-	}
+	// A teleprompter is told its own settings only, not keyed by ID.
+	a.send(message{"type": "mode", "mode": "teleprompter"})
+	expect(t, a.next("state_sync"), message{"settings": settings})
+	b.send(message{"type": "mode", "mode": "teleprompter"})
+	expect(t, b.next("state_sync"), message{"settings": map[string]any{}})
 }
 
-func TestSendTeleprompterStateWithNoScriptYet(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	drain(prompter.Send)
-
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-
-	if msg["script"] != "" {
-		t.Fatalf("script = %v, want empty string", msg["script"])
-	}
-	if msg["has_script"] != false {
-		t.Fatalf("has_script = %v, want false", msg["has_script"])
-	}
-	if msg["markdown_enabled"] != false {
-		t.Fatalf("markdown_enabled = %v, want false", msg["markdown_enabled"])
-	}
-	if msg["is_playing"] != false {
-		t.Fatalf("is_playing = %v, want false", msg["is_playing"])
-	}
-	if msg["at_end"] != false {
-		t.Fatalf("at_end = %v, want false", msg["at_end"])
-	}
-}
-
-func TestSendTeleprompterStateIncludesOnlyOwnSettings(t *testing.T) {
-	h := New()
-	prompterA := h.Register(nil)
-	prompterB := h.Register(nil)
-	drain(prompterA.Send)
-	drain(prompterB.Send)
-
-	h.RecordSetting(prompterA.ID, "speed", map[string]interface{}{"value": 1.5})
-	h.RecordSetting(prompterB.ID, "speed", map[string]interface{}{"value": 2.5})
-
-	h.SendTeleprompterState(prompterA.ID)
-	msg := readOne(t, prompterA.Send)
-
-	settings, ok := msg["settings"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("settings missing or wrong type: %#v", msg["settings"])
-	}
-	if settings["scrollSpeed"] != 1.5 {
-		t.Fatalf("settings[scrollSpeed] = %v, want 1.5", settings["scrollSpeed"])
-	}
-	if _, ok := settings["id"]; ok {
-		t.Fatalf("settings = %#v, want a flat snapshot for prompterA only, not keyed by participant ID", settings)
-	}
-}
-
-func TestSetMarkdownFromControllerRequiresControllerRole(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	drain(prompter.Send)
-
-	// prompter has no role set, so this must not persist.
-	h.SetMarkdownFromController(prompter.ID, true)
-
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-	if msg["markdown_enabled"] != false {
-		t.Fatalf("markdown_enabled = %v, want false: a non-controller's markdown message must not persist", msg["markdown_enabled"])
-	}
-}
-
-func TestSetPlaybackFromControllerRequiresControllerRole(t *testing.T) {
-	h := New()
-	prompter := h.Register(nil)
-	drain(prompter.Send)
-
-	// prompter has no role set, so this must not persist.
-	h.SetPlaybackFromController(prompter.ID, "start")
-
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-	if msg["is_playing"] != false {
-		t.Fatalf("is_playing = %v, want false: a non-controller's playback message must not persist", msg["is_playing"])
-	}
-}
-
-func TestSetPlaybackFromControllerTracksPositionAndPlayState(t *testing.T) {
-	h := New()
-	ctrl := h.Register(nil)
-	prompter := h.Register(nil)
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	h.UpdateRole(ctrl.ID, "controller")
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	h.SetPlaybackFromController(ctrl.ID, "start")
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-	if msg["is_playing"] != true {
-		t.Fatalf("is_playing = %v, want true after start", msg["is_playing"])
+func TestLeavingDropsTheParticipantAndItsSettings(t *testing.T) {
+	r := newRoom(t)
+	controller, _ := r.join("controller")
+	prompter, _ := r.join("teleprompter")
+	r.Do(hub.SetNumber{Teleprompter: prompter.id, Setting: hub.Speed, Value: 2})
+	if got := r.ConnectionCount(); got != 2 {
+		t.Errorf("ConnectionCount = %d, want 2", got)
 	}
 
-	h.SetPlaybackFromController(ctrl.ID, "go_to_end")
-	h.SendTeleprompterState(prompter.ID)
-	msg = readOne(t, prompter.Send)
-	if msg["is_playing"] != false {
-		t.Fatalf("is_playing = %v, want false after go_to_end", msg["is_playing"])
+	_ = prompter.conn.Close()
+	expect(t, controller.next("participant_left"), message{"participant_id": prompter.id, "connection_count": 1.0})
+
+	if got := r.ConnectionCount(); got != 1 {
+		t.Errorf("ConnectionCount = %d, want 1", got)
 	}
-	if msg["at_end"] != true {
-		t.Fatalf("at_end = %v, want true after go_to_end", msg["at_end"])
-	}
-
-	h.SetPlaybackFromController(ctrl.ID, "go_to_beginning")
-	h.SendTeleprompterState(prompter.ID)
-	msg = readOne(t, prompter.Send)
-	if msg["at_end"] != false {
-		t.Fatalf("at_end = %v, want false after go_to_beginning", msg["at_end"])
-	}
-}
-
-func TestSetPlaybackFromControllerStartClearsAtEnd(t *testing.T) {
-	h := New()
-	ctrl := h.Register(nil)
-	prompter := h.Register(nil)
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	h.UpdateRole(ctrl.ID, "controller")
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	// go_to_end followed by start (e.g. a controller parking the prompter at
-	// the end, then resuming playback) must not leave atEnd and isPlaying
-	// both true: a newly-connecting teleprompter's applyStateSync() treats
-	// "at rest at the end" and "actively scrolling" as mutually exclusive,
-	// and running both goToEnd() and startScrolling() at once fights over
-	// scrollPos.
-	h.SetPlaybackFromController(ctrl.ID, "go_to_end")
-	h.SetPlaybackFromController(ctrl.ID, "start")
-
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-	if msg["is_playing"] != true {
-		t.Fatalf("is_playing = %v, want true after start", msg["is_playing"])
-	}
-	if msg["at_end"] != false {
-		t.Fatalf("at_end = %v, want false after start clears the parked-at-end position", msg["at_end"])
-	}
-}
-
-func TestSetScriptFromControllerResetsPlaybackState(t *testing.T) {
-	h := New()
-	ctrl := h.Register(nil)
-	prompter := h.Register(nil)
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	h.UpdateRole(ctrl.ID, "controller")
-	drain(ctrl.Send)
-	drain(prompter.Send)
-
-	h.SetPlaybackFromController(ctrl.ID, "start")
-	h.SetPlaybackFromController(ctrl.ID, "go_to_end")
-
-	// A fresh script push resets playback client-side on every teleprompter,
-	// so the hub's retained state should follow suit.
-	h.SetScriptFromController(ctrl.ID, "a new script")
-
-	h.SendTeleprompterState(prompter.ID)
-	msg := readOne(t, prompter.Send)
-	if msg["is_playing"] != false {
-		t.Fatalf("is_playing = %v, want false after a new script is set", msg["is_playing"])
-	}
-	if msg["at_end"] != false {
-		t.Fatalf("at_end = %v, want false after a new script is set", msg["at_end"])
-	}
+	_, sync := r.join("controller")
+	expect(t, sync, message{"settings": map[string]any{}})
 }

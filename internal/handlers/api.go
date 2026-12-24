@@ -7,7 +7,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+	"github.com/mirceanton/teleprompter/internal/hub"
 )
+
+// DefaultScrollLines is how far a scroll request moves when it doesn't say.
+const DefaultScrollLines = 5
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
@@ -32,9 +36,7 @@ func WebSocketHandler() http.HandlerFunc {
 		if err != nil {
 			return
 		}
-		p := h.Register(conn)
-		go p.WritePump()
-		p.ReadPump(h)
+		h.Serve(conn)
 	}
 }
 
@@ -52,46 +54,25 @@ func LiveHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func PlaybackBroadcast(msg string) http.HandlerFunc {
-	data := []byte(msg)
+// Playback returns a handler that issues cmd to the room in the request
+// context.
+func Playback(cmd hub.Command) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h := hubFrom(r); h != nil {
-			h.Broadcast(data, "")
+			h.Do(cmd)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func ScrollLines(direction string, lines int) http.HandlerFunc {
-	data, _ := json.Marshal(map[string]interface{}{
-		"type":      "scroll_lines",
-		"direction": direction,
-		"lines":     lines,
-		"smooth":    true,
-	})
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h := hubFrom(r); h != nil {
-			h.Broadcast(data, "")
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
-
-func ScrollLinesParam(direction string) http.HandlerFunc {
+// ScrollLinesParam scrolls by the {lines} route parameter, falling back to
+// DefaultScrollLines when it isn't a positive number.
+func ScrollLinesParam(direction hub.Direction) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		lines, err := strconv.Atoi(chi.URLParam(r, "lines"))
 		if err != nil || lines < 1 {
-			lines = 5
+			lines = DefaultScrollLines
 		}
-		data, _ := json.Marshal(map[string]interface{}{
-			"type":      "scroll_lines",
-			"direction": direction,
-			"lines":     lines,
-			"smooth":    true,
-		})
-		if h := hubFrom(r); h != nil {
-			h.Broadcast(data, "")
-		}
-		w.WriteHeader(http.StatusNoContent)
+		Playback(hub.ScrollLines{Direction: direction, Lines: lines})(w, r)
 	}
 }
