@@ -24,14 +24,14 @@ var templateFS embed.FS
 func hubRoutes(r chi.Router) {
 	r.Get("/api/ws", handlers.WebSocketHandler())
 
-	r.Post("/api/playback/start", handlers.PlaybackBroadcast(`{"type":"start"}`))
-	r.Post("/api/playback/stop", handlers.PlaybackBroadcast(`{"type":"pause"}`))
-	r.Post("/api/playback/scroll/top", handlers.PlaybackBroadcast(`{"type":"go_to_beginning"}`))
-	r.Post("/api/playback/scroll/beginning", handlers.PlaybackBroadcast(`{"type":"go_to_beginning"}`))
-	r.Post("/api/playback/scroll/back", handlers.ScrollLines("backward", 5))
-	r.Post("/api/playback/scroll/back/{lines}", handlers.ScrollLinesParam("backward"))
-	r.Post("/api/playback/scroll/forward", handlers.ScrollLines("forward", 5))
-	r.Post("/api/playback/scroll/forward/{lines}", handlers.ScrollLinesParam("forward"))
+	r.Post("/api/playback/start", handlers.Playback(hub.Start{}))
+	r.Post("/api/playback/stop", handlers.Playback(hub.Pause{}))
+	r.Post("/api/playback/scroll/top", handlers.Playback(hub.GoToBeginning{}))
+	r.Post("/api/playback/scroll/beginning", handlers.Playback(hub.GoToBeginning{}))
+	r.Post("/api/playback/scroll/back", handlers.Playback(hub.ScrollLines{Direction: hub.Backward, Lines: handlers.DefaultScrollLines}))
+	r.Post("/api/playback/scroll/back/{lines}", handlers.ScrollLinesParam(hub.Backward))
+	r.Post("/api/playback/scroll/forward", handlers.Playback(hub.ScrollLines{Direction: hub.Forward, Lines: handlers.DefaultScrollLines}))
+	r.Post("/api/playback/scroll/forward/{lines}", handlers.ScrollLinesParam(hub.Forward))
 }
 
 func main() {

@@ -179,9 +179,6 @@ function handleMessage(msg) {
     case 'pause':
       pauseScrolling();
       break;
-    case 'reset':
-      resetScrolling();
-      break;
     case 'speed':
       tp.scrollSpeed = msg.value;
       break;
@@ -220,10 +217,8 @@ function handleMessage(msg) {
 
 // ── Server-side state rehydration ─────────────────────────
 // The server retains the last-synced script, markdown toggle, playback
-// position, and this teleprompter's own settings on its hub, so a
-// reconnecting (or brand-new) teleprompter tab can rehydrate them instead of
-// sitting on a blank "Waiting for text…" screen until a controller notices
-// the new connection and pushes a manual resync.
+// position, and this teleprompter's own settings on its hub. This is the only
+// way a reconnecting (or brand-new) teleprompter catches up with the room.
 function applyStateSync(msg) {
   if (msg.has_script && typeof msg.script === 'string') {
     tp.content = msg.script;

@@ -2671,15 +2671,7 @@ function handleMessage(msg) {
       applyStateSync(msg);
       break;
     case 'connection_update':
-      updateParticipants(msg.participants || []);
-      if ((msg.connection_count || 0) > state.participants.length) {
-        setTimeout(() => { syncText(); syncAllSettings(); }, 1000);
-      }
-      break;
     case 'participants_update':
-      syncOnNewPrompters(msg.participants || []);
-      break;
-    case 'participants_list':
       updateParticipants(msg.participants || []);
       break;
     case 'participant_left':
@@ -2701,11 +2693,15 @@ function handleMessage(msg) {
 }
 
 // ── Server-side state rehydration ─────────────────────────
-// The server retains the last-synced script and per-prompter settings on
-// its hub, so a controller that reconnects (or a brand-new controller tab)
-// can pick up where things left off instead of starting from
-// DEFAULT_SCRIPT. This is the primary recovery path; the localStorage
+// The server retains the last-synced script, playback and markdown state, and
+// per-prompter settings on its hub, so a controller that reconnects (or a
+// brand-new controller tab) can pick up where things left off instead of
+// starting from DEFAULT_SCRIPT. This is the primary recovery path; the localStorage
 // mirror above only covers the brief window before this arrives.
+//
+// The server also brings joining teleprompters up to date by itself. The one
+// thing it can't know is the script of a room nobody has sent one to yet (a
+// new room, or after a server restart), so that is sent from here.
 function applyStateSync(msg) {
   if (msg.has_script && typeof msg.script === 'string') {
     const ta = document.getElementById('script-textarea');
@@ -2715,6 +2711,14 @@ function applyStateSync(msg) {
       updateWordCount();
       saveScriptLocally(msg.script);
     }
+    setPlaying(!!msg.is_playing);
+    setMarkdown(!!msg.markdown_enabled);
+  } else {
+    // Sending a script stops playback everywhere, so reflect that here too.
+    syncText();
+    setPlaying(false);
+    if (state.markdownEnabled) sendMsg({ type: 'markdown', enabled: true });
+    else setMarkdown(!!msg.markdown_enabled);
   }
   if (msg.settings && typeof msg.settings === 'object') {
     // Merge each id's persisted fields into its existing (defaults-filled)
@@ -2733,19 +2737,6 @@ function updateParticipants(list) {
   state.participants = list;
   initPrompterSettings();
   renderPrompterList();
-}
-
-function syncOnNewPrompters(list) {
-  const oldIds = new Set(
-    state.participants.filter(p => p.role === 'teleprompter').map(p => p.id)
-  );
-  state.participants = list;
-  initPrompterSettings();
-  renderPrompterList();
-  const hasNew = list.some(p => p.role === 'teleprompter' && !oldIds.has(p.id));
-  if (hasNew) {
-    setTimeout(() => { syncText(); syncAllSettings(); }, 500);
-  }
 }
 
 function handleParticipantLeft(id, list) {
@@ -2949,18 +2940,6 @@ function toggleMirror(id) {
   sendMsg({ type: 'mirror', horizontal: s.horizontalMirror, vertical: false, target_id: id });
 }
 
-function syncAllSettings() {
-  teleprompters().forEach(p => {
-    const s = state.prompterSettings[p.id];
-    if (!s) return;
-    sendMsg({ type: 'speed',         value: s.scrollSpeed,  target_id: p.id });
-    sendMsg({ type: 'width',         value: s.textWidth,    target_id: p.id });
-    sendMsg({ type: 'font_size',     value: s.fontSize,     target_id: p.id });
-    sendMsg({ type: 'mirror',        horizontal: s.horizontalMirror, vertical: false, target_id: p.id });
-    sendMsg({ type: 'lines_per_step',value: s.linesPerStep, target_id: p.id });
-  });
-}
-
 // ── Playback Controls ─────────────────────────────────────
 function togglePlay() {
   state.isPlaying = !state.isPlaying;
@@ -2995,7 +2974,12 @@ function scrollFwd() {
 }
 
 function toggleMarkdown() {
-  state.markdownEnabled = !state.markdownEnabled;
+  setMarkdown(!state.markdownEnabled);
+  sendMsg({ type: 'markdown', enabled: state.markdownEnabled });
+}
+
+function setMarkdown(enabled) {
+  state.markdownEnabled = enabled;
   const btn = document.getElementById('markdown-btn');
   const icon = document.getElementById('markdown-icon');
   const lbl = document.getElementById('markdown-label');
@@ -3008,7 +2992,6 @@ function toggleMarkdown() {
     icon.className = 'bi bi-file-text me-1';
     lbl.textContent = 'Plain Text';
   }
-  sendMsg({ type: 'markdown', enabled: state.markdownEnabled });
 }
 
 // ── Script / Sync ─────────────────────────────────────────
