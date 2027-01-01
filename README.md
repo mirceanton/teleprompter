@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="static/brand/app-icon.png" alt="Remote Teleprompter — Forward logo" width="128" height="128">
+</p>
+
 # Remote Teleprompter
 
 A **multi-device** teleprompter application that enables real-time teleprompter control between devices. One device (computer) acts as a controller to edit scripts and manage playback, while one or more other devices (phones/tablets) display the teleprompter text.
@@ -5,6 +9,8 @@ A **multi-device** teleprompter application that enables real-time teleprompter 
 This project was made to facilitate recording videos for my YouTube channel where I use my phone on a basic teleprompter in front of my camera and need to control it from my computer running OBS. With this project I can simply navigate to a URL on my phone and manage everything from my computer without touching the phone again until I'm done.
 
 Multiple teleprompter clients are supported to account for multi-camera setups with multiple teleprompters.
+
+The app's **Forward** logo is a custom cream `tp` ligature. [Brand assets and usage](docs/branding.md).
 
 > [!WARNING]
 > **AI Slop / Vibe Coded Project** — This is project is "AI Slop". This is something that was "built" in a weekend with heavy AI assistance to scratch a personal itch. The code works for my use case, but it has not been hardened, audited, or battle-tested. Deploy at your own risk, preferably not exposed to the open internet. No warranties, no support guarantees, no promises.
