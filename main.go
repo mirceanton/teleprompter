@@ -19,6 +19,9 @@ import (
 //go:embed templates
 var templateFS embed.FS
 
+//go:embed static
+var staticFS embed.FS
+
 // hubRoutes registers the routes that operate on the hub resolved from the
 // request context: the WebSocket endpoint and the playback REST API.
 func hubRoutes(r chi.Router) {
@@ -54,6 +57,7 @@ func main() {
 	r.Use(middleware.Recoverer)
 
 	r.Get("/api/live", handlers.LiveHandler)
+	r.Handle("/static/*", http.FileServer(http.FS(staticFS)))
 
 	if authSvc == nil {
 		// Single-user mode: no authentication, one global hub shared by
